@@ -111,3 +111,20 @@ export function applyLivePrice(
   };
   return [...bars.slice(0, -1), updated];
 }
+
+/** Inclusive cursor: overlap one prior candle so corrections at rollover replace local values. */
+export function candleDeltaFrom(bars: readonly CandleBar[]): number | null {
+  return bars.at(-2)?.time ?? bars.at(-1)?.time ?? null;
+}
+
+/** Replace matching timestamps, append newly fetched bars and keep the window bounded. */
+export function mergeCandleDelta(
+  previous: readonly CandleBar[],
+  delta: readonly CandleBar[],
+  limit: number,
+): readonly CandleBar[] {
+  if (delta.length === 0) return previous;
+  const bars = new Map(previous.map((bar) => [bar.time, bar]));
+  for (const bar of delta) bars.set(bar.time, bar);
+  return [...bars.values()].sort((a, b) => a.time - b.time).slice(-limit);
+}

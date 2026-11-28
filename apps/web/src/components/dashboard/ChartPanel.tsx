@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatPrice, formatSignedPercent, formatUtcDate } from "@/src/modules/format";
 import { useTopic } from "@/src/modules/live/stream-client";
-import { applyLivePrice, barChangePct, needsCandleReconcile, smaSeries } from "@/src/modules/quotes/chart-math";
+import { applyLivePrice, barChangePct, candleDeltaFrom, mergeCandleDelta, needsCandleReconcile, smaSeries } from "@/src/modules/quotes/chart-math";
 import {
   summarizeLatest,
   toCandleBars,
@@ -27,6 +27,7 @@ const INTERVAL_MS: Record<ChartInterval, number> = {
 
 const INTERVAL_LIMIT: Record<ChartInterval, number> = { "1m": 480, "5m": 480, "15m": 480, "1H": 500, "1D": 500 };
 
+const CANDLE_DELTA_LIMIT = 32;
 const DEFAULT_MA: readonly number[] = [5, 10, 20];
 
 interface CandlesResponse {
@@ -57,6 +58,9 @@ export function ChartPanel({
   const requestRef = useRef(0);
   const barsIntervalRef = useRef<ChartInterval>(initialInterval);
   const barsRef = useRef<readonly CandleBar[]>(initialBars);
+  // Keep fetched bars separate from the displayed candles that include live quotes.
+  const authoritativeRef = useRef<readonly CandleBar[]>(initialBars);
+  const requestPendingRef = useRef(false);
   // Newest live quote seen for this symbol. A reconcile fetch can take
   // hundreds of milliseconds; quotes arriving in flight must not be lost,
   // and the snapshot must never be folded back with an older quote than
@@ -67,25 +71,36 @@ export function ChartPanel({
   }, [bars]);
 
   const loadBars = useCallback(
-    (target: ChartInterval, requestId: number) => {
+    (target: ChartInterval, requestId: number, incremental = false) => {
+      requestPendingRef.current = true;
       setLoading(true);
       setError(null);
       setHoverIndex(null);
-      const params = new URLSearchParams({
-        symbol,
-        source: "okx",
-        interval: target,
-        limit: String(INTERVAL_LIMIT[target]),
-      });
-      fetch(`/api/candles?${params.toString()}`)
-        .then(async (response) => {
-          const body = (await response.json()) as CandlesResponse;
-          if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
-          return toCandleBars(Array.isArray(body.candles) ? (body.candles as CandleRow[]) : []);
-        })
+      const previous = authoritativeRef.current;
+      const limit = INTERVAL_LIMIT[target];
+      const from = incremental && barsIntervalRef.current === target ? candleDeltaFrom(previous) : null;
+      async function fetchBars(size: number, since: number | null) {
+        const params = new URLSearchParams({ symbol, source: "okx", interval: target, limit: String(size) });
+        if (since !== null) params.set("from", String(since));
+        const response = await fetch(`/api/candles?${params.toString()}`);
+        const body = (await response.json()) as CandlesResponse;
+        if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
+        return toCandleBars(Array.isArray(body.candles) ? (body.candles as CandleRow[]) : []);
+      }
+      async function snapshot() {
+        if (from === null) return fetchBars(limit, null);
+        const delta = await fetchBars(CANDLE_DELTA_LIMIT, from);
+        if (requestRef.current !== requestId) return previous;
+        // An ascending delta at the cap may be truncated. Refresh the recent
+        // window instead of keeping the chart stuck behind the live edge.
+        if (delta.length >= CANDLE_DELTA_LIMIT) return fetchBars(limit, null);
+        return mergeCandleDelta(previous, delta, limit);
+      }
+      void snapshot()
         .then((next) => {
           if (requestRef.current !== requestId) return;
           barsIntervalRef.current = target;
+          authoritativeRef.current = next;
           // Fold the newest live quote back in: the server snapshot can still
           // predate it (the collector persists the ticker before the candles),
           // and dropping it would leave the chart behind until the next tick.
@@ -95,11 +110,14 @@ export function ChartPanel({
           // applyLivePrice is a no-op when the snapshot already covers it.
           const latest = latestQuoteRef.current;
           setBars(latest ? applyLivePrice(next, latest.price, latest.tsMs, INTERVAL_MS[target]) : next);
-          setLoading(false);
         })
         .catch((cause: unknown) => {
           if (requestRef.current !== requestId) return;
           setError(cause instanceof Error ? cause.message : "加载失败");
+        })
+        .finally(() => {
+          if (requestRef.current !== requestId) return;
+          requestPendingRef.current = false;
           setLoading(false);
         });
     },
@@ -112,6 +130,7 @@ export function ChartPanel({
     // only when the displayed bars already belong to this interval.
     const requestId = ++requestRef.current;
     if (barsIntervalRef.current === interval) {
+      requestPendingRef.current = false;
       setLoading(false);
       return;
     }
@@ -131,8 +150,9 @@ export function ChartPanel({
     // authoritative series instead of letting the approximation linger. The
     // newest quote is replayed onto the fetched snapshot via latestQuoteRef,
     // so quotes arriving while the fetch is in flight are not lost.
-    if (!loading && needsCandleReconcile(barsRef.current, tsMs, intervalMs)) {
-      loadBars(interval, ++requestRef.current);
+    if (barsIntervalRef.current !== interval) return;
+    if (!requestPendingRef.current && needsCandleReconcile(barsRef.current, tsMs, intervalMs)) {
+      loadBars(interval, ++requestRef.current, true);
       return;
     }
     setBars((previous) => applyLivePrice(previous, quote.price!, tsMs, intervalMs));
